@@ -3,114 +3,146 @@ blueprint:
   description: >
     # Basic Smart Plug Media Lighting
 
-    **Version: 1.0.0**
+    **Version: 1.1.0**
 
     Turn smart plug lights on or off based on media player events.
-  source_url: https://github.com/owenvoke/home-assistant-blueprints/blob/main/automations/basic-smart-plug-media-lighting.yaml
+
+    Supports one or more devices (e.g. a streaming box and a PC). The lights
+    turn on as soon as any device turns on, and turn off only once all of the
+    selected devices are off. Media players, device trackers (home / not_home,
+    e.g. a PC seen by your router) and binary sensors can be mixed.
   domain: automation
   input:
-
     device_settings:
-      name: "Device Settings *"
+      name: Device Settings *
       icon: mdi:television
       input:
         device_settings_media_player:
-          name: "Media Player *"
-          description: |
-            This is the media player that should trigger the smart lights to be turned on or off.
-          default: [ ]
+          name: Media Player(s) / Device(s) *
+          description: >
+            The media player(s) or device tracker(s) that should trigger the
+            smart lights to be turned on or off. Select more than one to
+            support multiple devices.
+          default: []
           selector:
             entity:
-              domain: media_player
+              domain:
+                - media_player
+                - device_tracker
+                - binary_sensor
+              multiple: true
         device_settings_light_switch:
-          name: "Smart Plug (Lights) *"
-          description: |
+          name: Smart Plug (Lights) *
+          description: >
             This is the smart light plug that should be turned on or off.
-          default: [ ]
+          default: []
           selector:
             entity:
               domain: switch
         device_settings_tv_switch:
-          name: "Smart Plug (TV)"
-          description: |
-            If provided, this smart plug will be turned on automatically when the media player is turned on.
-          default: [ ]
+          name: Smart Plug (TV)
+          description: >
+            If provided, this smart plug will be turned on automatically when
+            a media player is turned on.
+          default: []
           selector:
             entity:
               domain: switch
-
     time_settings:
-      name: "Time Settings"
+      name: Time Settings
       icon: mdi:clock
       input:
         time_settings_only_after_enabled:
-          name: "Enable 'Only After Time'"
+          name: Enable 'Only After Time'
           description: >
-            Only trigger after the specified time.
+            Only turn things on after the specified time (and before sunrise).
+            Turning off is never restricted by time.
           default: true
           selector:
             boolean:
         time_settings_only_after_time:
-          name: "Only After Time"
+          name: Only After Time
           description: >
             The time that the automation should be triggered after.
           default: '17:00:00'
           selector:
             time:
-
+        time_settings_apply_to_turn_off:
+          name: Also Apply Time Window To Turning Off
+          description: >
+            If enabled, the lights will also only be turned off within the
+            time window (after the time above and before sunrise). Leave this
+            off to always turn the lights off when the devices turn off.
+          default: false
+          selector:
+            boolean:
     advanced_settings:
-      name: "Advanced Settings"
+      name: Advanced Settings
       icon: mdi:cog
       collapsed: true
       input:
         advanced_settings_turn_off_tv:
-          name: "Turn off TV"
+          name: Turn off TV
           description: >
-            Turn off the TV when the media player is turned off.
+            Turn off the TV when all media players are turned off.
           default: false
           selector:
             boolean:
-
 variables:
   device_settings_media_player: !input device_settings_media_player
   device_settings_light_switch: !input device_settings_light_switch
   device_settings_tv_switch: !input device_settings_tv_switch
   time_settings_only_after_enabled: !input time_settings_only_after_enabled
   time_settings_only_after_time: !input time_settings_only_after_time
+  time_settings_apply_to_turn_off: !input time_settings_apply_to_turn_off
   advanced_settings_turn_off_tv: !input advanced_settings_turn_off_tv
-
+  # Accept both a single entity (older versions) and a list of entities.
+  media_players: >-
+    {% set p = device_settings_media_player %}
+    {{ [p] if p is string else p }}
 triggers:
-  - entity_id: !input device_settings_media_player
-    from: "off"
-    to: "on"
-    trigger: state
+  # Any selected device goes from an "off" state to an active state
+  # (on / idle / playing / paused / home - devices report different states).
+  - trigger: state
+    entity_id: !input device_settings_media_player
+    from:
+      - 'off'
+      - 'not_home'
+    not_to:
+      - 'off'
+      - 'not_home'
+      - 'unavailable'
+      - 'unknown'
     id: media_player_turned_on
-  - entity_id: !input device_settings_media_player
-    from: "on"
-    to: "off"
-    trigger: state
+  # Any selected device turns off (ignoring unavailable/unknown blips).
+  - trigger: state
+    entity_id: !input device_settings_media_player
+    to:
+      - 'off'
+      - 'not_home'
+    not_from:
+      - 'unavailable'
+      - 'unknown'
     id: media_player_turned_off
-
-conditions:
-  - condition: and
-    enabled: !input time_settings_only_after_enabled
-    conditions:
-      - condition: time
-        after: !input time_settings_only_after_time
-        before: sensor.sun_next_rising
-
 actions:
   - choose:
       - conditions:
           - condition: trigger
             id:
               - media_player_turned_on
+          # The time window always gates turning things on.
+          - condition: and
+            enabled: !input time_settings_only_after_enabled
+            conditions:
+              - condition: time
+                after: !input time_settings_only_after_time
+                before: sensor.sun_next_rising
         sequence:
           - action: switch.turn_on
             target:
               entity_id: !input device_settings_light_switch
           - choose:
-              - conditions: "{{ device_settings_tv_switch != [] }}"
+              - conditions: '{{ device_settings_tv_switch != [] }}'
                 sequence:
                   - action: switch.turn_on
                     target:
@@ -119,15 +151,31 @@ actions:
           - condition: trigger
             id:
               - media_player_turned_off
+          # Optionally gate turning off by the time window as well.
+          - condition: and
+            enabled: !input time_settings_only_after_enabled
+            conditions:
+              - condition: or
+                conditions:
+                  - condition: template
+                    value_template: '{{ not time_settings_apply_to_turn_off }}'
+                  - condition: time
+                    after: !input time_settings_only_after_time
+                    before: sensor.sun_next_rising
+          # Only turn things off once every selected device is off.
+          - condition: template
+            value_template: >-
+              {{ media_players
+                 | select('is_state', ['off', 'not_home', 'unavailable', 'unknown'])
+                 | list | length == media_players | length }}
         sequence:
           - action: switch.turn_off
             target:
               entity_id: !input device_settings_light_switch
           - choose:
-              - conditions: "{{ advanced_settings_turn_off_tv and (device_settings_tv_switch != []) }}"
+              - conditions: '{{ advanced_settings_turn_off_tv and (device_settings_tv_switch != []) }}'
                 sequence:
                   - action: switch.turn_off
                     target:
                       entity_id: !input device_settings_tv_switch
-
 mode: single
